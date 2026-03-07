@@ -48,6 +48,22 @@
       color: var(--cyan);
       margin-bottom: 0.5rem;
     }
+    .breadcrumb {
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin-top: -0.5rem;
+      margin-bottom: 0.75rem;
+      flex-wrap: wrap;
+    }
+    .breadcrumb a {
+      color: var(--cyan);
+      text-decoration: none;
+    }
+    .breadcrumb a:hover { text-decoration: underline; }
+    .breadcrumb .sep { color: var(--text-muted); margin: 0 0.15rem; }
     .subtitle {
       color: var(--text-muted);
       font-size: 0.9rem;
@@ -178,7 +194,7 @@
       <span>/</span>
       <span>Exchange</span>
     </nav>
-    <h1>File Exchange</h1>
+    <h1 id="page-title">File Exchange</h1>
     <p class="subtitle">Drag and drop files to share them with your AI assistant, or download files it has prepared for you.</p>
 
     <div class="dropzone" id="dropzone">
@@ -194,6 +210,7 @@
     </div>
 
     <h2>Files</h2>
+    <div id="breadcrumb" class="breadcrumb"></div>
     <ul class="file-list" id="file-list">
       <li class="empty-state">Loading...</li>
     </ul>
@@ -209,8 +226,98 @@
     const progressContainer = document.getElementById('progress-container');
     const progressFill = document.getElementById('progress-fill');
     const progressText = document.getElementById('progress-text');
+    const breadcrumb = document.getElementById('breadcrumb');
+    const pageTitle = document.getElementById('page-title');
 
-    // Drag and drop
+    let currentPath = '';
+
+    // ── Navigation ──────────────────────────────────────────────────────
+
+    function getPathFromHash() {
+      const hash = location.hash;
+      if (hash.startsWith('#path=')) {
+        return decodeURIComponent(hash.slice(6));
+      }
+      return '';
+    }
+
+    function navigate(path) {
+      currentPath = path;
+      if (path) {
+        history.pushState({ path }, '', '#path=' + encodeURIComponent(path));
+      } else {
+        history.pushState({ path: '' }, '', location.pathname + location.search);
+      }
+      renderBreadcrumb();
+      updateTitle();
+      loadFiles();
+    }
+
+    window.addEventListener('popstate', () => {
+      currentPath = getPathFromHash();
+      renderBreadcrumb();
+      updateTitle();
+      loadFiles();
+    });
+
+    function renderBreadcrumb() {
+      breadcrumb.innerHTML = '';
+      if (!currentPath) {
+        breadcrumb.style.display = 'none';
+        return;
+      }
+      breadcrumb.style.display = '';
+
+      const root = document.createElement('a');
+      root.href = '#';
+      root.textContent = 'Exchange';
+      root.addEventListener('click', (e) => { e.preventDefault(); navigate(''); });
+      breadcrumb.appendChild(root);
+
+      if (currentPath) {
+        const segments = currentPath.split('/');
+        let built = '';
+        for (let i = 0; i < segments.length; i++) {
+          const sep = document.createElement('span');
+          sep.className = 'sep';
+          sep.textContent = '/';
+          breadcrumb.appendChild(sep);
+
+          built += (built ? '/' : '') + segments[i];
+          const segPath = built;
+
+          if (i < segments.length - 1) {
+            const link = document.createElement('a');
+            link.href = '#path=' + encodeURIComponent(segPath);
+            link.textContent = segments[i];
+            link.addEventListener('click', (e) => { e.preventDefault(); navigate(segPath); });
+            breadcrumb.appendChild(link);
+          } else {
+            const span = document.createElement('span');
+            span.textContent = segments[i];
+            breadcrumb.appendChild(span);
+          }
+        }
+      }
+    }
+
+    function updateTitle() {
+      if (currentPath) {
+        pageTitle.textContent = 'Exchange / ' + currentPath;
+        document.title = currentPath + ' — File Exchange';
+      } else {
+        pageTitle.textContent = 'File Exchange';
+        document.title = 'File Exchange';
+      }
+    }
+
+    // Encode each path segment separately (preserves / as separator in URL path)
+    function encodePath(path) {
+      return path.split('/').map(encodeURIComponent).join('/');
+    }
+
+    // ── Drag and Drop ───────────────────────────────────────────────────
+
     dropzone.addEventListener('click', () => fileInput.click());
     dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -258,6 +365,7 @@
         const file = fileArray[index];
         const params = new URLSearchParams();
         params.set('filename', file.name);
+        if (currentPath) params.set('path', currentPath);
         const uploadUrl = '/api/exchange/upload?' + params.toString();
         const xhr = new XMLHttpRequest();
 
@@ -307,12 +415,17 @@
       return Math.floor(seconds / 3600) + 'h ' + Math.ceil((seconds % 3600) / 60) + 'm left';
     }
 
+    // ── File List ───────────────────────────────────────────────────────
+
     async function loadFiles() {
       try {
-        const res = await fetch('/api/exchange');
+        const url = currentPath
+          ? '/api/exchange?path=' + encodeURIComponent(currentPath)
+          : '/api/exchange';
+        const res = await fetch(url);
         const items = await res.json();
 
-        if (items.length === 0) {
+        if (!Array.isArray(items) || items.length === 0) {
           fileList.innerHTML = '<li class="empty-state">No files yet. Drop something above to get started.</li>';
           return;
         }
@@ -321,20 +434,58 @@
         for (const item of items) {
           const li = document.createElement('li');
           li.className = 'file-item';
+
           const icon = item.type === 'dir' ? '&#128193;' : '&#128196;';
           const size = item.type === 'file' ? formatSize(item.size) : '';
           const ago = timeAgo(new Date(item.modified));
+          const fullPath = currentPath ? currentPath + '/' + item.name : item.name;
 
-          li.innerHTML = `
-            <div class="file-info">
-              <span class="file-icon">${icon}</span>
-              <span class="file-name">${item.name}</span>
-            </div>
-            <span class="file-meta">${size} ${ago}</span>
-            <div class="file-actions">
-              ${item.type === 'file' ? `<a href="/api/exchange/download/${encodeURIComponent(item.name)}">Download</a>` : ''}
-              ${item.type === 'file' ? `<button class="delete" data-name="${encodeURIComponent(item.name)}">Delete</button>` : ''}
-            </div>`;
+          const fileInfo = document.createElement('div');
+          fileInfo.className = 'file-info';
+          const iconSpan = document.createElement('span');
+          iconSpan.className = 'file-icon';
+          iconSpan.innerHTML = icon;
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'file-name';
+          nameSpan.textContent = item.name;
+          fileInfo.append(iconSpan, nameSpan);
+
+          const fileMeta = document.createElement('span');
+          fileMeta.className = 'file-meta';
+          fileMeta.textContent = [size, ago].filter(Boolean).join(' ');
+
+          const fileActions = document.createElement('div');
+          fileActions.className = 'file-actions';
+
+          if (item.type === 'dir') {
+            const browseBtn = document.createElement('button');
+            browseBtn.textContent = 'Browse';
+            browseBtn.addEventListener('click', () => navigate(fullPath));
+
+            const downloadLink = document.createElement('a');
+            downloadLink.href = '/api/exchange/download-folder/' + encodePath(fullPath);
+            downloadLink.textContent = 'Download ZIP';
+
+            const deleteBtn = document.createElement('button');
+            deleteBtn.className = 'delete';
+            deleteBtn.textContent = 'Delete';
+            deleteBtn.addEventListener('click', () => deleteItem(fullPath));
+
+            fileActions.append(browseBtn, downloadLink, deleteBtn);
+          } else {
+            const downloadLink = document.createElement('a');
+            downloadLink.href = '/api/exchange/download/' + encodePath(fullPath);
+            downloadLink.textContent = 'Download';
+
+            const deleteBtn = document.createElement('button');
+            deleteBtn.className = 'delete';
+            deleteBtn.textContent = 'Delete';
+            deleteBtn.addEventListener('click', () => deleteItem(fullPath));
+
+            fileActions.append(downloadLink, deleteBtn);
+          }
+
+          li.append(fileInfo, fileMeta, fileActions);
           fileList.appendChild(li);
         }
       } catch (e) {
@@ -342,17 +493,17 @@
       }
     }
 
-    async function deleteFile(name) {
-      if (!confirm(`Delete ${name}?`)) return;
+    async function deleteItem(fullPath) {
+      if (!confirm('Delete ' + fullPath + '?')) return;
       try {
         await fetch('/api/exchange/delete', {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: name }),
+          body: JSON.stringify({ path: fullPath }),
         });
         loadFiles();
       } catch (e) {
-        alert('Failed to delete file');
+        alert('Failed to delete');
       }
     }
 
@@ -371,12 +522,10 @@
       return Math.floor(seconds / 86400) + 'd ago';
     }
 
-    // Event delegation for delete buttons (avoids inline onclick escaping issues)
-    fileList.addEventListener('click', (e) => {
-      const btn = e.target.closest('.delete');
-      if (btn) deleteFile(decodeURIComponent(btn.dataset.name));
-    });
-
+    // ── Init ────────────────────────────────────────────────────────────
+    currentPath = getPathFromHash();
+    renderBreadcrumb();
+    updateTitle();
     loadFiles();
   </script>
 </body>

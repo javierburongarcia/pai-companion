@@ -10,8 +10,9 @@
  *   - ~/exchange/ → /exchange (file exchange)
  */
 
-import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync, readdirSync, unlinkSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync, readdirSync, unlinkSync, rmSync } from "fs";
 import { join, extname, dirname, resolve, basename } from "path";
+import { spawn } from "child_process";
 
 const PORT = Number(process.env.PORT) || 8080;
 const VIEW_DIR = process.env.VIEW_DIR || "/portal";
@@ -21,6 +22,7 @@ const AGENTS_DIR = process.env.AGENTS_DIR || "/agents";
 const WORK_DIR = process.env.WORK_DIR || "/work";
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const CLAUDE_DIR = process.env.CLAUDE_DIR || "/dotclaude";
+const LOOP_STATE_DIR = process.env.LOOP_STATE_DIR || "/loop-state";
 const MAX_UPLOAD_SIZE = Number(process.env.MAX_UPLOAD_SIZE) || 1024 * 1024 * 1024; // 1GB
 
 /** Allowed directories for the browse API */
@@ -459,6 +461,52 @@ Bun.serve({
         });
       }
 
+      // GET /api/exchange/download-folder/... — Download folder as ZIP (streamed)
+      if (req.method === "GET" && reqPath.startsWith("/api/exchange/download-folder/")) {
+        const folderSub = reqPath.slice("/api/exchange/download-folder/".length);
+        if (!folderSub || folderSub.includes("..")) {
+          return new Response("Forbidden", { status: 403, headers: CORS_HEADERS });
+        }
+        const folderPath = safePath(EXCHANGE_DIR, folderSub);
+        if (!folderPath) {
+          return new Response("Forbidden", { status: 403, headers: CORS_HEADERS });
+        }
+        if (!existsSync(folderPath)) {
+          return new Response("Not Found", { status: 404, headers: CORS_HEADERS });
+        }
+        if (!statSync(folderPath).isDirectory()) {
+          return new Response("Not a directory", { status: 400, headers: CORS_HEADERS });
+        }
+        const folderName = basename(folderPath);
+        // Check if folder has any contents (zip exits 12 on empty dirs)
+        const folderContents = readdirSync(folderPath);
+        const zipHeaders = {
+          "Content-Type": "application/zip",
+          "Content-Disposition": `attachment; filename="${folderName}.zip"`,
+          ...CORS_HEADERS,
+        };
+        if (folderContents.length === 0) {
+          // Return a minimal valid empty ZIP (End of Central Directory record only)
+          const emptyZip = Buffer.from([
+            0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          ]);
+          return new Response(emptyZip, { headers: zipHeaders });
+        }
+        const zipProc = spawn("zip", ["-r", "-", "."], { cwd: folderPath });
+        const stream = new ReadableStream({
+          start(controller) {
+            zipProc.stdout.on("data", (chunk: Buffer) => controller.enqueue(chunk));
+            zipProc.stdout.on("end", () => controller.close());
+            zipProc.stderr.on("data", (d: Buffer) => console.error("zip:", d.toString()));
+            zipProc.on("error", (e: Error) => controller.error(e));
+          },
+          cancel() { zipProc.kill(); },
+        });
+        return new Response(stream, { headers: zipHeaders });
+      }
+
       // POST /api/exchange/upload?path=&filename= — Upload file (raw body)
       if (req.method === "POST" && reqPath === "/api/exchange/upload") {
         const subpath = url.searchParams.get("path") || "";
@@ -507,10 +555,10 @@ Bun.serve({
             return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
           }
           if (statSync(filePath).isDirectory()) {
-            return new Response(JSON.stringify({ error: "Cannot delete directories" }), { status: 400, headers: JSON_HEADERS });
+            rmSync(filePath, { recursive: true, force: true });
+          } else {
+            unlinkSync(filePath);
           }
-
-          unlinkSync(filePath);
           return new Response(JSON.stringify({ ok: true }), { headers: JSON_HEADERS });
         } catch (e) {
           return new Response(JSON.stringify({ error: "Delete failed" }), { status: 500, headers: JSON_HEADERS });
@@ -637,6 +685,259 @@ Bun.serve({
       } catch (e) {
         return new Response(JSON.stringify({ error: "Failed to read file" }), { status: 500, headers: JSON_HEADERS });
       }
+    }
+
+    // ── Loop Manager API ──────────────────────────────────────────────
+    if (reqPath.startsWith("/api/loops")) {
+      // Types (local only, no imports needed)
+      interface LoopEntry {
+        id: string; label: string; prdPath: string; maxIterations: number;
+        resourceGate?: string; status: string; queuePosition?: number;
+        createdAt: string; lastRunAt?: string; completedAt?: string;
+        algorithmSessionId?: string; notes?: string;
+      }
+      interface LoopLibraryStore { entries: LoopEntry[]; queuePaused: boolean; updatedAt: string; }
+      interface ScheduleEntry {
+        id: string; label: string; type: string; cronTarget?: string; cron?: string;
+        onceAt?: string; systemdUnit?: string; command: string; loopLibraryId?: string;
+        enabled: boolean; status: string; lastRunAt?: string; lastExitCode?: number;
+      }
+      interface ScheduleStore { entries: ScheduleEntry[]; updatedAt: string; }
+
+      function readLoopLibrary(): LoopLibraryStore {
+        const p = join(LOOP_STATE_DIR, "loop-library.json");
+        if (!existsSync(p)) return { entries: [], queuePaused: false, updatedAt: new Date().toISOString() };
+        try { return JSON.parse(readFileSync(p, "utf-8")); }
+        catch { return { entries: [], queuePaused: false, updatedAt: new Date().toISOString() }; }
+      }
+      function writeLoopLibrary(store: LoopLibraryStore): void {
+        store.updatedAt = new Date().toISOString();
+        writeFileSync(join(LOOP_STATE_DIR, "loop-library.json"), JSON.stringify(store, null, 2));
+      }
+      function readSchedule(): ScheduleStore {
+        const p = join(LOOP_STATE_DIR, "schedule.json");
+        if (!existsSync(p)) return { entries: [], updatedAt: new Date().toISOString() };
+        try { return JSON.parse(readFileSync(p, "utf-8")); }
+        catch { return { entries: [], updatedAt: new Date().toISOString() }; }
+      }
+      function writeSchedule(store: ScheduleStore): void {
+        store.updatedAt = new Date().toISOString();
+        writeFileSync(join(LOOP_STATE_DIR, "schedule.json"), JSON.stringify(store, null, 2));
+      }
+      function getFullState() { return { library: readLoopLibrary(), schedule: readSchedule() }; }
+      function genId(prefix: string): string {
+        return `${prefix}-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
+      }
+
+      // GET /api/loops/state
+      if (req.method === "GET" && reqPath === "/api/loops/state") {
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/library/add
+      if (req.method === "POST" && reqPath === "/api/loops/library/add") {
+        let body: any;
+        try { body = await req.json(); } catch { return new Response(JSON.stringify({ error: "Invalid JSON" }), { status: 400, headers: JSON_HEADERS }); }
+        const { label, prdPath, maxIterations } = body || {};
+        if (!label || typeof label !== "string" || !label.trim())
+          return new Response(JSON.stringify({ error: "label is required" }), { status: 400, headers: JSON_HEADERS });
+        if (!prdPath || typeof prdPath !== "string" || !prdPath.trim())
+          return new Response(JSON.stringify({ error: "prdPath is required" }), { status: 400, headers: JSON_HEADERS });
+        if (!maxIterations || !Number.isInteger(maxIterations) || maxIterations < 1)
+          return new Response(JSON.stringify({ error: "maxIterations must be an integer >= 1" }), { status: 400, headers: JSON_HEADERS });
+        const store = readLoopLibrary();
+        const entry: LoopEntry = {
+          id: genId("loop"), label: label.trim(), prdPath: prdPath.trim(),
+          maxIterations, status: "active", createdAt: new Date().toISOString(),
+        };
+        store.entries.push(entry);
+        writeLoopLibrary(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/library/enqueue/:id
+      if (req.method === "POST" && reqPath.startsWith("/api/loops/library/enqueue/")) {
+        const id = reqPath.slice("/api/loops/library/enqueue/".length);
+        const store = readLoopLibrary();
+        const entry = store.entries.find(e => e.id === id);
+        if (!entry) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
+        const maxPos = store.entries.filter(e => e.queuePosition != null).reduce((m, e) => Math.max(m, e.queuePosition!), 0);
+        entry.status = "queued";
+        entry.queuePosition = maxPos + 1;
+        writeLoopLibrary(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/library/archive/:id
+      if (req.method === "POST" && reqPath.startsWith("/api/loops/library/archive/")) {
+        const id = reqPath.slice("/api/loops/library/archive/".length);
+        const store = readLoopLibrary();
+        const entry = store.entries.find(e => e.id === id);
+        if (!entry) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
+        entry.status = "archived";
+        delete entry.queuePosition;
+        writeLoopLibrary(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/library/restore/:id
+      if (req.method === "POST" && reqPath.startsWith("/api/loops/library/restore/")) {
+        const id = reqPath.slice("/api/loops/library/restore/".length);
+        const store = readLoopLibrary();
+        const entry = store.entries.find(e => e.id === id);
+        if (!entry) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
+        entry.status = "active";
+        writeLoopLibrary(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // DELETE /api/loops/library/:id
+      if (req.method === "DELETE" && reqPath.startsWith("/api/loops/library/")) {
+        const id = reqPath.slice("/api/loops/library/".length);
+        const store = readLoopLibrary();
+        const idx = store.entries.findIndex(e => e.id === id);
+        if (idx === -1) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
+        store.entries.splice(idx, 1);
+        writeLoopLibrary(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/queue/pause
+      if (req.method === "POST" && reqPath === "/api/loops/queue/pause") {
+        const store = readLoopLibrary();
+        store.queuePaused = true;
+        writeLoopLibrary(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/queue/resume
+      if (req.method === "POST" && reqPath === "/api/loops/queue/resume") {
+        const store = readLoopLibrary();
+        store.queuePaused = false;
+        writeLoopLibrary(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/queue/reorder
+      if (req.method === "POST" && reqPath === "/api/loops/queue/reorder") {
+        let body: any;
+        try { body = await req.json(); } catch { return new Response(JSON.stringify({ error: "Invalid JSON" }), { status: 400, headers: JSON_HEADERS }); }
+        const { id, toPosition } = body || {};
+        const store = readLoopLibrary();
+        const entry = store.entries.find(e => e.id === id);
+        if (!entry) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
+        // Get all queued entries sorted by position
+        const queued = store.entries.filter(e => e.status === "queued").sort((a, b) => (a.queuePosition || 0) - (b.queuePosition || 0));
+        // Remove target, insert at new position
+        const filtered = queued.filter(e => e.id !== id);
+        const pos = Math.max(1, Math.min(toPosition, filtered.length + 1));
+        filtered.splice(pos - 1, 0, entry);
+        // Renumber with no gaps
+        filtered.forEach((e, i) => { e.queuePosition = i + 1; });
+        writeLoopLibrary(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // DELETE /api/loops/queue/:id
+      if (req.method === "DELETE" && reqPath.startsWith("/api/loops/queue/")) {
+        const id = reqPath.slice("/api/loops/queue/".length);
+        const store = readLoopLibrary();
+        const entry = store.entries.find(e => e.id === id);
+        if (!entry) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
+        entry.status = "active";
+        delete entry.queuePosition;
+        // Renumber remaining queued entries
+        const remaining = store.entries.filter(e => e.status === "queued").sort((a, b) => (a.queuePosition || 0) - (b.queuePosition || 0));
+        remaining.forEach((e, i) => { e.queuePosition = i + 1; });
+        writeLoopLibrary(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/schedule/add
+      if (req.method === "POST" && reqPath === "/api/loops/schedule/add") {
+        let body: any;
+        try { body = await req.json(); } catch { return new Response(JSON.stringify({ error: "Invalid JSON" }), { status: 400, headers: JSON_HEADERS }); }
+        const { label, type, command, cron, onceAt, loopLibraryId } = body || {};
+        if (!label || typeof label !== "string" || !label.trim())
+          return new Response(JSON.stringify({ error: "label is required" }), { status: 400, headers: JSON_HEADERS });
+        if (!type || (type !== "once" && type !== "recurring"))
+          return new Response(JSON.stringify({ error: "type must be 'once' or 'recurring'" }), { status: 400, headers: JSON_HEADERS });
+        if (!command || typeof command !== "string" || !command.trim())
+          return new Response(JSON.stringify({ error: "command is required" }), { status: 400, headers: JSON_HEADERS });
+        if (type === "recurring" && (!cron || typeof cron !== "string" || !cron.trim()))
+          return new Response(JSON.stringify({ error: "cron is required for recurring schedules" }), { status: 400, headers: JSON_HEADERS });
+        if (type === "once" && (!onceAt || !/^\d{2}:\d{2}$/.test(onceAt)))
+          return new Response(JSON.stringify({ error: "onceAt is required (HH:MM) for once schedules" }), { status: 400, headers: JSON_HEADERS });
+
+        const id = genId("sched");
+        const store = readSchedule();
+        const entry: ScheduleEntry = {
+          id, label: label.trim(), type, command: command.trim(),
+          enabled: false, status: "disabled",
+          ...(cron && { cron: cron.trim() }),
+          ...(onceAt && { onceAt }),
+          ...(loopLibraryId && { loopLibraryId }),
+        };
+        store.entries.push(entry);
+        writeSchedule(store);
+
+        // Build cronCommand (user must run this manually outside Docker)
+        let cronCommand: string;
+        if (type === "recurring") {
+          cronCommand = `(crontab -l 2>/dev/null; echo "${cron.trim()} /usr/local/bin/bun /home/javi/.claude/PAI/Tools/algorithm.ts schedule run ${id} # ${label.trim()}") | crontab -`;
+        } else {
+          cronCommand = `echo "/usr/local/bin/bun /home/javi/.claude/PAI/Tools/algorithm.ts schedule run ${id}" | at ${onceAt}`;
+        }
+
+        const state = getFullState();
+        return new Response(JSON.stringify({ ...state, cronCommand }), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/schedule/enable/:id
+      if (req.method === "POST" && reqPath.startsWith("/api/loops/schedule/enable/")) {
+        const id = reqPath.slice("/api/loops/schedule/enable/".length);
+        const store = readSchedule();
+        const entry = store.entries.find(e => e.id === id);
+        if (!entry) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
+        entry.enabled = true;
+        entry.status = "enabled";
+        writeSchedule(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/schedule/disable/:id
+      if (req.method === "POST" && reqPath.startsWith("/api/loops/schedule/disable/")) {
+        const id = reqPath.slice("/api/loops/schedule/disable/".length);
+        const store = readSchedule();
+        const entry = store.entries.find(e => e.id === id);
+        if (!entry) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
+        entry.enabled = false;
+        entry.status = "disabled";
+        writeSchedule(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // DELETE /api/loops/schedule/:id
+      if (req.method === "DELETE" && reqPath.startsWith("/api/loops/schedule/")) {
+        const id = reqPath.slice("/api/loops/schedule/".length);
+        const store = readSchedule();
+        const idx = store.entries.findIndex(e => e.id === id);
+        if (idx === -1) return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
+        store.entries.splice(idx, 1);
+        writeSchedule(store);
+        return new Response(JSON.stringify(getFullState()), { headers: JSON_HEADERS });
+      }
+
+      // POST /api/loops/schedule/run/:id
+      if (req.method === "POST" && reqPath.startsWith("/api/loops/schedule/run/")) {
+        const id = reqPath.slice("/api/loops/schedule/run/".length);
+        Bun.spawn(["bun", "/dotclaude/PAI/Tools/algorithm.ts", "schedule", "run", id], {
+          detached: true, stdio: ["ignore", "ignore", "ignore"],
+        });
+        return new Response(JSON.stringify({ ok: true, message: "Job queued for execution" }), { headers: JSON_HEADERS });
+      }
+
+      return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: JSON_HEADERS });
     }
 
     // ── Block path traversal ───────────────────────────────────────────
